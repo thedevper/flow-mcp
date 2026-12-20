@@ -14,6 +14,27 @@ const UPLOAD_DIR = join(HOME_DIR, "uploads");
 const STUDIO_HTML = fileURLToPath(new URL("../studio/index.html", import.meta.url));
 const MAX_UPLOAD = 200 * 1024 * 1024;
 
+// Which code this process loaded: dist/flow.js's mtime at start (every build rewrites it). A client compares it with
+// the owner's. Found 2026-12-20: a `node dist/studio.js` started before the agent-first support owned the port for
+// four days, so every client's video job failed on "Settings trigger" while the code on disk handled the new layout.
+export const BUILD = statSync(fileURLToPath(new URL("./flow.js", import.meta.url))).mtimeMs;
+const STARTED = Date.now();
+
+export type OwnerInfo = { name?: string; build?: number; pid?: number; started?: number };
+
+// A warning when the owner runs older code than `own` (an owner from before this check reports no build at all).
+export function staleOwnerWarning(own: number, owner: OwnerInfo | null): string | undefined {
+  if (owner?.name !== "flow-mcp") return undefined;
+  if (typeof owner.build === "number" && owner.build >= own) return undefined;
+  const who = owner.pid ? `pid ${owner.pid}` : `see: lsof -nP -iTCP:${PORT} -sTCP:LISTEN`;
+  const since = owner.started ? `, running since ${new Date(owner.started).toISOString()}` : "";
+  return (
+    `The flow-mcp process that owns port ${PORT} and drives Flow (${who}${since}) runs OLDER code than the code on disk, ` +
+    "so Flow jobs can fail on steps the newer code handles. Restart that process: a standalone `node dist/studio.js` " +
+    "(Flow Studio) is stopped and started again; Claude's own connector reloads when Claude is restarted."
+  );
+}
+
 const MIME: Record<string, string> = {
   ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".gif": "image/gif",
   ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
@@ -73,7 +94,7 @@ export async function startServer(core: Core): Promise<ServerRole> {
       if (!allowedHosts.has(req.headers.host ?? "")) return json(res, 403, { error: "Bad host." });
       const url = new URL(req.url ?? "/", `http://${req.headers.host}`);
 
-      if (req.method === "GET" && url.pathname === "/api/health") return json(res, 200, { name: "flow-mcp" });
+      if (req.method === "GET" && url.pathname === "/api/health") return json(res, 200, { name: "flow-mcp", build: BUILD, pid: process.pid, started: STARTED });
       if (url.pathname === "/favicon.ico") return void res.writeHead(204).end();
       if (req.method === "GET" && url.pathname === "/") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });

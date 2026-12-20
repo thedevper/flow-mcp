@@ -151,6 +151,46 @@ describe("credit cap", () => {
   });
 });
 
+describe("owner process running older code", async () => {
+  const { BUILD, staleOwnerWarning } = await import("../dist/server.js");
+  test("an owner from before the build stamp is flagged", () => {
+    assert.match(staleOwnerWarning(BUILD, { name: "flow-mcp" }), /OLDER code/);
+  });
+  test("an owner built earlier is flagged with its pid", () => {
+    assert.match(staleOwnerWarning(BUILD, { name: "flow-mcp", build: BUILD - 1, pid: 45119, started: 0 }), /pid 45119/);
+  });
+  test("an owner on the same or newer build is not", () => {
+    assert.equal(staleOwnerWarning(BUILD, { name: "flow-mcp", build: BUILD }), undefined);
+    assert.equal(staleOwnerWarning(BUILD, { name: "flow-mcp", build: BUILD + 1 }), undefined);
+  });
+  test("no answer or another program is not", () => {
+    assert.equal(staleOwnerWarning(BUILD, null), undefined);
+    assert.equal(staleOwnerWarning(BUILD, { name: "something-else" }), undefined);
+  });
+  // In a child process: PORT is read when server.js loads, and this file has loaded it with the real port already.
+  test("a health answer that is not JSON never loses the job's own answer", async () => {
+    const { createServer } = await import("node:http");
+    const { execFile } = await import("node:child_process");
+    const { mkdirSync } = await import("node:fs");
+    const owner = createServer((req, res) => {
+      if (req.url === "/api/health") return void res.writeHead(200).end(); // empty body: r.json() rejects
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jobs: ["kept"] }));
+    });
+    await new Promise((ok) => owner.listen(0, "127.0.0.1", ok));
+    const home = join(scratch, "remote-home");
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, "token"), "t");
+    const remote = new URL("../dist/remote.js", import.meta.url).href;
+    const script = `const { RemoteCore } = await import(${JSON.stringify(remote)}); console.log(JSON.stringify(await new RemoteCore().status({})));`;
+    const out = await new Promise((ok, fail) =>
+      execFile(process.execPath, ["--input-type=module", "-e", script], {
+        env: { ...process.env, FLOW_MCP_HOME: home, FLOW_MCP_PORT: String(owner.address().port) },
+      }, (err, stdout, stderr) => (err ? fail(new Error(stderr || err.message)) : ok(stdout))),
+    ).finally(() => owner.close());
+    assert.deepEqual(JSON.parse(out), { jobs: ["kept"] });
+  });
+});
+
 describe("Google speech limits", async () => {
   const { perMinuteWait } = await import("../dist/gemini.js");
   test("a per-minute 429 waits as long as Google asks", () => {

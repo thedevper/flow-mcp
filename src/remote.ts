@@ -4,7 +4,7 @@ import { basename, isAbsolute, join, relative } from "node:path";
 import { HOME_DIR } from "./chrome.js";
 import { captionPreviewHere, captionSetupHere, captionsHere, narrateHere, presenterHere, transcribeHere, voicesHere, type Core } from "./core.js";
 import { stageCopy } from "./flow.js";
-import { PORT, TOKEN_FILE } from "./server.js";
+import { BUILD, PORT, TOKEN_FILE, staleOwnerWarning, type OwnerInfo } from "./server.js";
 
 // The owner process may not be allowed to read the folders macOS protects per app (Claude Desktop's own flow-mcp got
 // EPERM on a reference under ~/Desktop), while this process can. So files there are copied into HOME_DIR/uploads
@@ -45,6 +45,18 @@ export function stageFiles(value: unknown, key = "", seen = new Map<string, stri
   return value;
 }
 
+// Asked at most every 30 s: the owner may be restarted while this client lives on.
+let ownerCheck: { at: number; warning?: string } | undefined;
+async function ownerWarning(): Promise<string | undefined> {
+  if (ownerCheck && Date.now() - ownerCheck.at < 30_000) return ownerCheck.warning;
+  // Never throws: the job's own answer has already arrived, and a bad health read must not lose it.
+  const info = (await fetch(`http://127.0.0.1:${PORT}/api/health`, { signal: AbortSignal.timeout(3000) })
+    .then((r) => r.json())
+    .catch(() => null)) as OwnerInfo | null;
+  ownerCheck = { at: Date.now(), warning: staleOwnerWarning(BUILD, info) };
+  return ownerCheck.warning;
+}
+
 // Used when another flow-mcp process (Studio or a second Claude client) already owns the Flow tab and queue.
 async function call(method: string, args: unknown): Promise<unknown> {
   const res = await fetch(`http://127.0.0.1:${PORT}/api/${method}`, {
@@ -53,8 +65,9 @@ async function call(method: string, args: unknown): Promise<unknown> {
     body: JSON.stringify(args ?? {}),
   });
   const data = (await res.json()) as { error?: string };
-  if (!res.ok) throw new Error(data.error ?? `flow-mcp owner process answered ${res.status}`);
-  return data;
+  const warning = await ownerWarning();
+  if (!res.ok) throw new Error([data.error ?? `flow-mcp owner process answered ${res.status}`, warning].filter(Boolean).join(" "));
+  return warning && data && typeof data === "object" && !Array.isArray(data) ? { owner_warning: warning, ...data } : data;
 }
 
 export class RemoteCore implements Core {
