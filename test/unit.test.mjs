@@ -202,3 +202,61 @@ describe("Google speech limits", async () => {
     assert.equal(perMinuteWait(e), undefined);
   });
 });
+
+describe("download folder scan", () => {
+  async function setup() {
+    const { chmodSync, mkdirSync, readdirSync } = await import("node:fs");
+    const own = join(scratch, "dl-own-" + Math.random().toString(36).slice(2));
+    const locked = join(scratch, "dl-locked-" + Math.random().toString(36).slice(2));
+    mkdirSync(own, { recursive: true });
+    mkdirSync(locked, { recursive: true });
+    writeFileSync(join(own, "a.mp4"), "x");
+    writeFileSync(join(locked, "old.mp4"), "x");
+    chmodSync(locked, 0o000);
+    let blocked = false;
+    try {
+      readdirSync(locked);
+    } catch {
+      blocked = true;
+    }
+    return { own, locked, blocked, unlock: () => chmodSync(locked, 0o755), lock: () => chmodSync(locked, 0o000) };
+  }
+
+  test("an unreadable fallback folder (macOS privacy EPERM) does not hide files in our own", async (t) => {
+    const { downloadsNow } = await import("../dist/flow.js");
+    const s = await setup();
+    try {
+      if (!s.blocked) return t.skip("chmod 000 does not block this user (root?): the folder is still readable");
+      const seen = downloadsNow(s.own, s.locked);
+      assert.deepEqual([...seen], [`${s.own}/a.mp4`]);
+      assert.deepEqual(seen.readable, [s.own]);
+    } finally {
+      s.unlock();
+    }
+  });
+
+  test("an unreadable OWN folder throws instead of being skipped", async (t) => {
+    const { downloadsNow } = await import("../dist/flow.js");
+    const s = await setup();
+    try {
+      if (!s.blocked) return t.skip("chmod 000 does not block this user (root?): the folder is still readable");
+      assert.throws(() => downloadsNow(s.locked, s.own), /EACCES|EPERM/);
+    } finally {
+      s.unlock();
+    }
+  });
+
+  test("a fallback folder unreadable at the baseline stays out of the scan once it becomes readable", async (t) => {
+    const { downloadsNow } = await import("../dist/flow.js");
+    const s = await setup();
+    try {
+      if (!s.blocked) return t.skip("chmod 000 does not block this user (root?): the folder is still readable");
+      const seen = downloadsNow(s.own, s.locked);
+      s.unlock();
+      // its old file has no baseline, so scanning it would call old.mp4 new: the baseline lists only readable folders
+      assert.ok(!seen.readable.includes(s.locked));
+    } finally {
+      s.unlock();
+    }
+  });
+});

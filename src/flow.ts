@@ -796,10 +796,46 @@ async function useOwnDownloadDir(page: Page): Promise<void> {
 // Chrome's own Downloads folder, where files land whenever the override above has been reset out from under us.
 const SYSTEM_DOWNLOADS = join(homedir(), "Downloads");
 
-// Everything already sitting in either folder, so a new arrival can be told apart from what was there before.
-function downloadsNow(): Set<string> {
-  const seen = new Set<string>();
-  for (const dir of [DOWNLOAD_DIR, SYSTEM_DOWNLOADS]) if (existsSync(dir)) for (const f of readdirSync(dir)) seen.add(`${dir}/${f}`);
+const unreadableWarned = new Set<string>();
+
+// The files in a folder, or [] when it does not exist. A folder this process may not read (macOS privacy refuses
+// ~/Downloads, EPERM, to a background process) throws, unless it is the optional fallback: then it is skipped, and
+// null says so. Our own folder is never optional: an error there must surface instead of polling to a timeout.
+function listDir(dir: string, optional: boolean): string[] | null {
+  try {
+    return readdirSync(dir);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return [];
+    if (optional && (code === "EPERM" || code === "EACCES")) {
+      if (!unreadableWarned.has(dir)) {
+        unreadableWarned.add(dir);
+        console.error(`flow-mcp: not allowed to read ${dir} (${code}); it is left out of the download scan.`);
+      }
+      return null;
+    }
+    throw e;
+  }
+}
+
+// What was in the download folders before a download, and which of them could be read then: a folder that was
+// unreadable has no baseline, so it must stay out of the scan even if it becomes readable mid-wait (every old file
+// in it would look new).
+export class DownloadBaseline extends Set<string> {
+  readable: string[] = [];
+  fallback: string | undefined;
+}
+
+// Everything already sitting in our folder and the fallback, so a new arrival can be told apart from what was there.
+export function downloadsNow(own: string = DOWNLOAD_DIR, fallback: string | undefined = SYSTEM_DOWNLOADS): DownloadBaseline {
+  const seen = new DownloadBaseline();
+  seen.fallback = fallback;
+  for (const [dir, optional] of [[own, false], ...(fallback ? [[fallback, true]] : [])] as [string, boolean][]) {
+    const files = listDir(dir, optional);
+    if (!files) continue;
+    seen.readable.push(dir);
+    for (const f of files) seen.add(`${dir}/${f}`);
+  }
   return seen;
 }
 
@@ -813,9 +849,9 @@ async function waitForDownloadedFile(page: Page, before: Set<string>, timeoutMs:
     await pause(page, 250);
     // Both places: ours, and Chrome's own folder for when the override has been reset behind our back.
     const candidates: string[] = [];
-    for (const dir of [DOWNLOAD_DIR, SYSTEM_DOWNLOADS]) {
-      if (!existsSync(dir)) continue;
-      for (const f of readdirSync(dir)) {
+    const dirs = before instanceof DownloadBaseline ? before.readable : [DOWNLOAD_DIR, SYSTEM_DOWNLOADS];
+    for (const dir of dirs) {
+      for (const f of listDir(dir, dir !== DOWNLOAD_DIR) ?? []) {
         if (before.has(`${dir}/${f}`) || f.endsWith(".crdownload") || f.startsWith(".")) continue;
         candidates.push(join(dir, f));
       }
