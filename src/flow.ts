@@ -1,4 +1,5 @@
 import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readdir } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, extname, join } from "node:path";
 import type { Locator, Page } from "playwright-core";
@@ -798,22 +799,50 @@ const SYSTEM_DOWNLOADS = join(homedir(), "Downloads");
 
 const unreadableWarned = new Set<string>();
 
-// The files in a folder, or [] when it does not exist. A folder this process may not read (macOS privacy refuses
-// ~/Downloads, EPERM, to a background process) throws, unless it is the optional fallback: then it is skipped, and
-// null says so. Our own folder is never optional: an error there must surface instead of polling to a timeout.
-function listDir(dir: string, optional: boolean): string[] | null {
+function leaveOut(dir: string, why: string): null {
+  if (!unreadableWarned.has(dir)) {
+    unreadableWarned.add(dir);
+    console.error(`flow-mcp: ${why}; it is left out of the download scan.`);
+  }
+  return null;
+}
+
+type ReadFolder = (dir: string) => Promise<string[]>;
+const OPTIONAL_READ_MS = 2000;
+const stillReading = new Set<string>();
+
+// macOS can leave an open of ~/Downloads unanswered (a privacy question nobody sees): no result and no error. Read
+// synchronously, that stopped the whole server. Each stuck read also holds one of libuv's four file threads, so there
+// is never a second one while the first is out. null = no answer (yet).
+async function readInTime(dir: string, read: ReadFolder, limitMs: number): Promise<string[] | null> {
+  if (stillReading.has(dir)) return null;
+  stillReading.add(dir);
+  const answer = read(dir).finally(() => stillReading.delete(dir));
+  let timer: NodeJS.Timeout | undefined;
   try {
-    return readdirSync(dir);
+    return await Promise.race([answer, new Promise<null>((done) => (timer = setTimeout(done, limitMs, null)))]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// The files in a folder, or [] when it does not exist. A folder this process may not read (macOS privacy refuses
+// ~/Downloads, EPERM, to a background process, or never answers) throws, unless it is the optional fallback: then it is
+// skipped, and null says so. Our own folder is never optional: an error there must surface instead of polling to a
+// timeout.
+async function listDir(
+  dir: string,
+  optional: boolean,
+  read: ReadFolder = (d) => readdir(d),
+  limitMs = OPTIONAL_READ_MS,
+): Promise<string[] | null> {
+  try {
+    if (!optional) return readdirSync(dir);
+    return (await readInTime(dir, read, limitMs)) ?? leaveOut(dir, `no answer when reading ${dir}`);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return [];
-    if (optional && (code === "EPERM" || code === "EACCES")) {
-      if (!unreadableWarned.has(dir)) {
-        unreadableWarned.add(dir);
-        console.error(`flow-mcp: not allowed to read ${dir} (${code}); it is left out of the download scan.`);
-      }
-      return null;
-    }
+    if (optional && (code === "EPERM" || code === "EACCES")) return leaveOut(dir, `not allowed to read ${dir} (${code})`);
     throw e;
   }
 }
@@ -827,11 +856,16 @@ export class DownloadBaseline extends Set<string> {
 }
 
 // Everything already sitting in our folder and the fallback, so a new arrival can be told apart from what was there.
-export function downloadsNow(own: string = DOWNLOAD_DIR, fallback: string | undefined = SYSTEM_DOWNLOADS): DownloadBaseline {
+export async function downloadsNow(
+  own: string = DOWNLOAD_DIR,
+  fallback: string | undefined = SYSTEM_DOWNLOADS,
+  read?: ReadFolder,
+  limitMs?: number,
+): Promise<DownloadBaseline> {
   const seen = new DownloadBaseline();
   seen.fallback = fallback;
   for (const [dir, optional] of [[own, false], ...(fallback ? [[fallback, true]] : [])] as [string, boolean][]) {
-    const files = listDir(dir, optional);
+    const files = await listDir(dir, optional, read, limitMs);
     if (!files) continue;
     seen.readable.push(dir);
     for (const f of files) seen.add(`${dir}/${f}`);
@@ -851,7 +885,7 @@ async function waitForDownloadedFile(page: Page, before: Set<string>, timeoutMs:
     const candidates: string[] = [];
     const dirs = before instanceof DownloadBaseline ? before.readable : [DOWNLOAD_DIR, SYSTEM_DOWNLOADS];
     for (const dir of dirs) {
-      for (const f of listDir(dir, dir !== DOWNLOAD_DIR) ?? []) {
+      for (const f of (await listDir(dir, dir !== DOWNLOAD_DIR)) ?? []) {
         if (before.has(`${dir}/${f}`) || f.endsWith(".crdownload") || f.startsWith(".")) continue;
         candidates.push(join(dir, f));
       }
@@ -1066,7 +1100,7 @@ async function downloadOpenCollection(page: Page, timeoutMs: number): Promise<st
   // Flow hides its top bar once the grid is scrolled, and counting the collection scrolls it.
   await scrollToTop(page);
   await pause(page, 600);
-  const before = downloadsNow();
+  const before = await downloadsNow();
   // The top bar's own button: in <flow-media-grid-controls> since Flow's agent-centric layout (mapped 2026-12-16; it was
   // <flow-more-options-menu> before). Every tile in the collection also carries a hidden "More options", and .first()
   // picked one of those once the collection held 20 (click timed out), so the lookup stays scoped to the top bar.
@@ -1265,7 +1299,7 @@ async function downloadTile(page: Page, target: Locator | TileResolver, targetSt
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const tile = await resolve();
-      const before = downloadsNow();
+      const before = await downloadsNow();
       // Flow only shows a tile's toolbar for a real pointer move over it - Playwright's hover() does not trigger it.
       // The toolbar's "More options" beats a right-click, which can land on the <video> and raise Chrome's own menu.
       await hoverTile(page, tile, 250);
@@ -1569,7 +1603,7 @@ async function savePortrait(page: Page, name: string): Promise<string> {
   mkdirSync(dir, { recursive: true });
   const picture = page.getByRole("img", { name: "Generated character image" }).first();
   const button = page.getByRole("button", { name: "Download image", exact: true });
-  const before = downloadsNow();
+  const before = await downloadsNow();
   let pressed = false;
   for (let attempt = 0; attempt < 3 && !pressed; attempt++) {
     await hoverTile(page, picture);
@@ -1744,7 +1778,7 @@ async function downloadScene(page: Page, scene: FlowAsset, targetStem: string): 
   else await tile.click();
   await page.waitForURL(/\/scene\//, { timeout: 30_000 });
   await pause(page, 3000);
-  const before = downloadsNow();
+  const before = await downloadsNow();
   await page.getByRole("button", { name: "Download scene", exact: true }).click();
   const file = await waitForDownloadedFile(page, before, 600_000);
   const target = `${targetStem}${extensionOf(file)}`;

@@ -227,7 +227,7 @@ describe("download folder scan", () => {
     const s = await setup();
     try {
       if (!s.blocked) return t.skip("chmod 000 does not block this user (root?): the folder is still readable");
-      const seen = downloadsNow(s.own, s.locked);
+      const seen = await downloadsNow(s.own, s.locked);
       assert.deepEqual([...seen], [`${s.own}/a.mp4`]);
       assert.deepEqual(seen.readable, [s.own]);
     } finally {
@@ -240,7 +240,7 @@ describe("download folder scan", () => {
     const s = await setup();
     try {
       if (!s.blocked) return t.skip("chmod 000 does not block this user (root?): the folder is still readable");
-      assert.throws(() => downloadsNow(s.locked, s.own), /EACCES|EPERM/);
+      await assert.rejects(downloadsNow(s.locked, s.own), /EACCES|EPERM/);
     } finally {
       s.unlock();
     }
@@ -251,12 +251,48 @@ describe("download folder scan", () => {
     const s = await setup();
     try {
       if (!s.blocked) return t.skip("chmod 000 does not block this user (root?): the folder is still readable");
-      const seen = downloadsNow(s.own, s.locked);
+      const seen = await downloadsNow(s.own, s.locked);
       s.unlock();
       // its old file has no baseline, so scanning it would call old.mp4 new: the baseline lists only readable folders
       assert.ok(!seen.readable.includes(s.locked));
     } finally {
       s.unlock();
     }
+  });
+
+  // macOS may never answer an open of ~/Downloads (a privacy question nobody sees), so the read neither returns nor throws.
+  test("a fallback folder that never answers is left out, the event loop runs on and ten scans start one read", async () => {
+    const { downloadsNow } = await import("../dist/flow.js");
+    const s = await setup();
+    s.unlock();
+    let reads = 0;
+    const never = () => (reads++, new Promise(() => {}));
+    let ticked = false;
+    setTimeout(() => (ticked = true), 5);
+    const started = Date.now();
+    const first = await downloadsNow(s.own, s.locked, never, 50);
+    assert.ok(Date.now() - started < 1000, "the scan returned within the limit");
+    assert.ok(ticked, "a timer fired while the read was stuck");
+    const rest = await Promise.all(Array.from({ length: 9 }, () => downloadsNow(s.own, s.locked, never, 50)));
+    assert.equal(reads, 1);
+    for (const seen of [first, ...rest]) {
+      assert.deepEqual([...seen], [`${s.own}/a.mp4`]);
+      assert.deepEqual(seen.readable, [s.own]);
+    }
+  });
+
+  test("a late answer adds nothing to the scan that gave up on it, and the next scan reads again", async () => {
+    const { downloadsNow } = await import("../dist/flow.js");
+    const s = await setup();
+    s.unlock();
+    let answer;
+    const slow = () => new Promise((resolve) => (answer = resolve));
+    const gaveUp = await downloadsNow(s.own, s.locked, slow, 20);
+    answer(["old.mp4"]);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual([...gaveUp], [`${s.own}/a.mp4`]);
+    assert.deepEqual(gaveUp.readable, [s.own]);
+    const next = await downloadsNow(s.own, s.locked, async () => ["old.mp4"], 1000);
+    assert.deepEqual(next.readable, [s.own, s.locked]);
   });
 });
